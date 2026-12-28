@@ -1,17 +1,17 @@
 # { "Depends": "py-genlayer:1jb45aa8ynh2a9c9xn3b7qqh8sm5q93hwfp7jqmwsfhh8jpz09h6" }
 
-# BountyEscrowJudge : a reusable multi-bounty marketplace primitive with
-# rubric-based, multi-validator AI adjudication and a bounded appeal round.
+# BountyEscrowJudge : a reusable multi bounty marketplace primitive with
+# rubric based, multi validator AI adjudication and a bounded appeal round.
 #
 # Boundary of responsibilities
-#   * Deterministic (on-chain) code owns: access control, lifecycle/state
+#   * Deterministic (on chain) code owns: access control, lifecycle/state
 #     transitions, input validation, rubric parsing, duplicate guards,
-#     per-criterion pass/fail, weighted score, verdict bands, appeal limits.
-#   * Non-deterministic code owns only: fetching the live deliverable and
-#     asking an LLM to score each rubric criterion (0-100) with evidence.
-#   * Consensus: every validator independently re-fetches and re-scores, then
+#     per criterion pass/fail, weighted score, verdict bands, appeal limits.
+#   * Nondeterministic code owns only: fetching the live deliverable and
+#     asking an LLM to score each rubric criterion (0 to 100) with evidence.
+#   * Consensus: every validator independently fetches again and scores again, then
 #     accepts the leader only if the derived verdict and every derived
-#     per-criterion pass/fail flag match, and the weighted score is within a
+#     per criterion pass/fail flag match, and the weighted score is within a
 #     fixed tolerance.
 
 import json
@@ -19,10 +19,7 @@ from dataclasses import dataclass
 
 from genlayer import *
 
-
-# ---------------------------------------------------------------------------
 # Lifecycle constants
-# ---------------------------------------------------------------------------
 BOUNTY_OPEN = "OPEN"
 BOUNTY_AWARDED = "AWARDED"
 BOUNTY_CANCELLED = "CANCELLED"
@@ -35,9 +32,7 @@ SUB_FINAL_REJECTED = "FINAL_REJECTED"
 
 APPEALABLE = (SUB_NEEDS_REVISION, SUB_REJECTED)
 
-# ---------------------------------------------------------------------------
 # Limits (deterministic guards)
-# ---------------------------------------------------------------------------
 MAX_TITLE = 120
 MAX_DESCRIPTION = 4000
 MAX_RUBRIC = 4000
@@ -54,14 +49,11 @@ MAX_LIST_LIMIT = 50
 DEFAULT_PASSING_SCORE = 70
 DEFAULT_CRITERION_PASS_SCORE = 60
 DEFAULT_REVISION_FLOOR = 40
-SCORE_TOLERANCE = 15  # max weighted-score drift accepted between validators
+SCORE_TOLERANCE = 15  # max weighted score drift accepted between validators
 
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 
-
-# ---------------------------------------------------------------------------
 # Storage schema
-# ---------------------------------------------------------------------------
 @allow_storage
 @dataclass
 class Criterion:
@@ -69,7 +61,6 @@ class Criterion:
     requirement: str
     weight: u256
     mandatory: bool
-
 
 @allow_storage
 @dataclass
@@ -91,7 +82,6 @@ class Submission:
     initial_verdict: str
     initial_score: u256
 
-
 @allow_storage
 @dataclass
 class Bounty:
@@ -111,13 +101,9 @@ class Bounty:
     winner: Address
     winning_submission_id: u256
 
-
-# ---------------------------------------------------------------------------
 # Pure deterministic helpers (no storage, no nondet calls)
-# ---------------------------------------------------------------------------
 def _fail(message: str):
     raise gl.vm.UserError(message)
-
 
 def _clean_text(value: str, field: str, max_len: int, min_len: int = 1) -> str:
     if not isinstance(value, str):
@@ -128,7 +114,6 @@ def _clean_text(value: str, field: str, max_len: int, min_len: int = 1) -> str:
     if len(text) > max_len:
         _fail(field + " exceeds " + str(max_len) + " characters")
     return text
-
 
 def _validate_url(url: str, field: str = "deliverable_url") -> str:
     text = _clean_text(url, field, MAX_URL)
@@ -146,6 +131,22 @@ def _validate_url(url: str, field: str = "deliverable_url") -> str:
         _fail(field + " must include a valid host")
     return text
 
+def _url_key(url: str) -> str:
+    """Comparison key for duplicate checks: lowercase scheme and host, drop one trailing slash."""
+    text = url.strip()
+    if "://" not in text:
+        return text
+    scheme, rest = text.split("://", 1)
+    cut = len(rest)
+    for sep in ("/", "?", "#"):
+        i = rest.find(sep)
+        if i != -1 and i < cut:
+            cut = i
+    host = rest[:cut].lower()
+    tail = rest[cut:]
+    if tail.endswith("/") and "?" not in tail and "#" not in tail:
+        tail = tail[:-1]
+    return scheme.lower() + "://" + host + tail
 
 def _as_int(value, field: str, lo: int, hi: int) -> int:
     if isinstance(value, bool):
@@ -158,7 +159,6 @@ def _as_int(value, field: str, lo: int, hi: int) -> int:
         _fail(field + " must be between " + str(lo) + " and " + str(hi))
     return n
 
-
 def _parse_rubric(rubric: str) -> dict:
     """Parse a rubric into structured criteria.
 
@@ -168,7 +168,7 @@ def _parse_rubric(rubric: str) -> dict:
                        "criteria": [{"id": "tests", "requirement": "...",
                                      "weight": 40, "mandatory": true}, ...]}
       2. JSON array of criteria (strings or objects).
-      3. Plain text: one criterion per line (lines may start with "- ").
+      3. Plain text: one criterion per line (lines may start with a dash or bullet).
     """
     passing = DEFAULT_PASSING_SCORE
     crit_pass = DEFAULT_CRITERION_PASS_SCORE
@@ -232,7 +232,7 @@ def _parse_rubric(rubric: str) -> dict:
         if len(requirement) > 500:
             _fail("criterion requirement exceeds 500 characters")
         if not cid or len(cid) > 40:
-            _fail("criterion id must be 1-40 characters")
+            _fail("criterion id must be 1 to 40 characters")
         if cid in seen_ids:
             _fail("duplicate criterion id: " + cid)
         seen_ids.append(cid)
@@ -247,7 +247,6 @@ def _parse_rubric(rubric: str) -> dict:
         "criteria": criteria,
     }
 
-
 def _weighted_score(scores: list, weights: list) -> int:
     total_weight = 0
     acc = 0
@@ -258,10 +257,8 @@ def _weighted_score(scores: list, weights: list) -> int:
         return 0
     return (acc + total_weight // 2) // total_weight
 
-
 def _criterion_flags(scores: list, criterion_pass_score: int) -> list:
     return [int(s) >= criterion_pass_score for s in scores]
-
 
 def _derive_verdict(
     scores: list,
@@ -272,7 +269,7 @@ def _derive_verdict(
     revision_floor: int,
     appeal: bool,
 ) -> str:
-    """Deterministic verdict from per-criterion scores. The LLM never picks it."""
+    """Deterministic verdict from per criterion scores. The LLM never picks it."""
     weighted = _weighted_score(scores, weights)
     flags = _criterion_flags(scores, criterion_pass_score)
     mandatory_ok = True
@@ -287,7 +284,6 @@ def _derive_verdict(
         return SUB_NEEDS_REVISION
     return SUB_REJECTED
 
-
 def _coerce_score(value) -> int:
     if isinstance(value, bool):
         return 0
@@ -296,7 +292,6 @@ def _coerce_score(value) -> int:
     except (ValueError, TypeError):
         return 0
     return max(0, min(100, n))
-
 
 def _normalize_llm_scores(response, criteria_ids: list) -> list:
     """Map an LLM JSON answer onto the rubric's criterion order."""
@@ -329,9 +324,8 @@ def _normalize_llm_scores(response, criteria_ids: list) -> list:
         _fail("LLM_BAD_OUTPUT: no criterion scores found")
     return [0 if s is None else s for s in scores]
 
-
 def _sanitize_untrusted(text: str) -> str:
-    """Neutralise delimiter spoofing inside fetched / user-supplied text."""
+    """Neutralise delimiter spoofing inside fetched or user supplied text."""
     return (
         text.replace("<<<", "< < <")
         .replace(">>>", "> > >")
@@ -339,16 +333,12 @@ def _sanitize_untrusted(text: str) -> str:
         .replace("[UNTRUSTED", "[ UNTRUSTED")
     )
 
-
 def _truncate(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[:limit] + " ...[truncated]"
 
-
-# ---------------------------------------------------------------------------
 # Contract
-# ---------------------------------------------------------------------------
 class BountyEscrowJudge(gl.Contract):
     bounties: DynArray[Bounty]
     total_submissions: u256
@@ -359,7 +349,7 @@ class BountyEscrowJudge(gl.Contract):
     def __init__(self):
         pass
 
-    # ----- internal deterministic lookups ---------------------------------
+    #  internal deterministic lookups
     def _bounty(self, bounty_id: int) -> Bounty:
         if bounty_id < 0 or bounty_id >= len(self.bounties):
             _fail("bounty not found")
@@ -369,6 +359,20 @@ class BountyEscrowJudge(gl.Contract):
         if submission_id < 0 or submission_id >= len(bounty.submissions):
             _fail("submission not found")
         return bounty.submissions[submission_id]
+
+    def _url_already_claimed_in_bounty(
+        self, bounty: Bounty, url: str, exclude_submission_id: int = -1
+    ) -> bool:
+        """True if url was used as a deliverable or appeal URL by any submission on this bounty."""
+        key = _url_key(url)
+        for s in bounty.submissions:
+            if exclude_submission_id >= 0 and int(s.id) == exclude_submission_id:
+                continue
+            if _url_key(s.deliverable_url) == key:
+                return True
+            if s.appeal_url and _url_key(s.appeal_url) == key:
+                return True
+        return False
 
     def _rubric_view(self, bounty: Bounty) -> dict:
         return {
@@ -438,9 +442,9 @@ class BountyEscrowJudge(gl.Contract):
             "initial_score": int(s.initial_score),
         }
 
-    # ----- non-deterministic evaluation -----------------------------------
+    #  nondeterministic evaluation
     def _evaluate(self, ctx: dict, appeal: bool) -> dict:
-        """Run live fetch + per-criterion LLM scoring under validator consensus.
+        """Run live fetch and per criterion LLM scoring under validator consensus.
 
         `ctx` is a plain memory dict copied out of storage before entering the
         nondeterministic block.
@@ -480,7 +484,7 @@ class BountyEscrowJudge(gl.Contract):
             rubric_lines = []
             for c in ctx["criteria"]:
                 rubric_lines.append(
-                    "- id=" + c["id"] + " | weight=" + str(c["weight"])
+                    "id=" + c["id"] + " | weight=" + str(c["weight"])
                     + " | mandatory=" + ("yes" if c["mandatory"] else "no")
                     + " | requirement: " + c["requirement"]
                 )
@@ -521,8 +525,8 @@ class BountyEscrowJudge(gl.Contract):
                 "TASK: For EACH rubric criterion give an integer score from 0 to 100 for how well the "
                 "deliverable satisfies it, plus a short evidence quote or observation.\n"
                 "Respond ONLY with JSON of this exact shape:\n"
-                '{"criteria": [{"id": "<criterion id>", "score": <0-100>, "evidence": "<short text>"}], '
-                '"rationale": "<1-3 sentences>"}'
+                '{"criteria": [{"id": "<criterion id>", "score": <0 to 100>, "evidence": "<short text>"}], '
+                '"rationale": "<1 to 3 sentences>"}'
             )
 
             response = gl.nondet.exec_prompt(prompt, response_format="json")
@@ -613,7 +617,7 @@ class BountyEscrowJudge(gl.Contract):
             self.total_approved = u256(int(self.total_approved) + 1)
         return verdict
 
-    # ----- writes ----------------------------------------------------------
+    #  writes
     @gl.public.write
     def create_bounty(
         self, title: str, description: str, rubric: str, reward_label: str
@@ -662,8 +666,8 @@ class BountyEscrowJudge(gl.Contract):
         for s in b.submissions:
             if s.hunter == sender:
                 _fail("hunter already submitted to this bounty")
-            if s.deliverable_url == url:
-                _fail("deliverable_url already submitted to this bounty")
+        if self._url_already_claimed_in_bounty(b, url):
+            _fail("deliverable_url already used by a submission or appeal on this bounty")
 
         submission_id = len(b.submissions)
         s = b.submissions.append_new_get()
@@ -726,9 +730,8 @@ class BountyEscrowJudge(gl.Contract):
             _fail("only the submitting hunter can appeal")
         url = _validate_url(updated_url, "updated_url")
         note = _clean_text(appeal_note, "appeal_note", MAX_APPEAL_NOTE)
-        for other in b.submissions:
-            if other.id != s.id and (other.deliverable_url == url or other.appeal_url == url):
-                _fail("updated_url already used by another submission")
+        if self._url_already_claimed_in_bounty(b, url, int(s.id)):
+            _fail("updated_url already used by a submission or appeal on this bounty")
 
         rubric = self._rubric_view(b)
         ctx = {
@@ -764,7 +767,7 @@ class BountyEscrowJudge(gl.Contract):
             _fail("bounty already has a winner")
         b.status = BOUNTY_CANCELLED
 
-    # ----- views -----------------------------------------------------------
+    #  views
     @gl.public.view
     def get_bounty(self, bounty_id: int) -> dict:
         return self._bounty_dict(self._bounty(bounty_id))
